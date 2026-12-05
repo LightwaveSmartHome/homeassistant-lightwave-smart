@@ -68,7 +68,7 @@ Read-only `lwrf_*` attributes are still on the entities. For generation 2 lights
 | Lightwave2 | Lightwave Smart |
 | --- | --- |
 | `lightwave2.set_brightness` | `lightwave_smart.set_brightness` |
-| `lightwave2.click` with a numeric code | An event entity on the device. A socket reports `Short.1` to `Short.5`, `Long`, and `Long-Release`. A dimmer or wirefree prefixes those with `Up.` or `Down.` (`Down.Short.2` is down, pressed twice). The same numeric codes are still fired as `lightwave_smart.click`. That event is deprecated and will be removed. |
+| `lightwave2.click` with a numeric code | An event entity on the device. A socket reports `Short.1` to `Short.5`, `Long`, and `Long-Release`. A dimmer or wirefree prefixes those with `Up.` or `Down.` (`Down.Short.2` is down, pressed twice). The same numeric codes are still fired as `lightwave_smart.click`. That event is deprecated and will be removed; its codes are in [Deprecated events and services](deprecated.md). |
 | `lightwave2.reconnect` | `lightwave_smart.reconnect`. This should no longer be required. Open an [issue](https://github.com/LightwaveSmartHome/homeassistant-lightwave-smart/issues) if the connection or device states still need a manual kick. |
 | `lightwave2.update_states` | `lightwave_smart.update_states`. Same guidance as reconnect. |
 | `lightwave2.whdelete` | Delete automations that called this. Lightwave Smart has no webhook-delete service. |
@@ -79,7 +79,7 @@ Lights, switches, thermostats, TRVs, covers, sensors (including power and energy
 
 - A maintained integration. Lightwave2's own readme sends you here.
 - Account Linking sign-in on Lightwave in your browser (or Refresh Token sign-in), neither of which stores your password in Home Assistant.
-- Button presses as event entities. The automation editor lists `Short.1`, `Down.Long`, and the other types. Numeric codes still arrive on the deprecated `lightwave_smart.click` event, in the table above.
+- Button presses as event entities. The automation editor lists `Short.1`, `Down.Long`, and the other types. Numeric codes still arrive on the deprecated `lightwave_smart.click` event, listed in [Deprecated events and services](deprecated.md).
 - A firmware update entity on generation 2 devices. That entity can install an update.
 - A Cloud Link sensor on each hub. Home Assistant raises a repair when the connection is still down two minutes after it drops, and removes the repair when the link connects again.
 - Reload on the integration's three-dot menu when you add a device. A restart still works.
