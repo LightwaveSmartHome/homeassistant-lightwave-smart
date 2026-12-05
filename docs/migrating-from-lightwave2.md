@@ -54,7 +54,7 @@ When you remove Lightwave 2 before adding Lightwave Smart:
 
 - **Default entity IDs that stay the same**: lights (`light.<name>`), switches and sockets (`switch.<name>`), thermostats and TRVs (`climate.<name>`), covers (`cover.<name>`), button locks (`lock.<name>_lock`), and device sensors (`sensor.<name>_current_consumption`, `sensor.<name>_total_consumption`, battery, illuminance, current, voltage, signal strength). Dashboards, scenes, scripts, YAML automations, and the Energy dashboard keep working on those default IDs and continue their existing history and statistics.
 - **Default entity IDs that change**:
-  - **Status LEDs**: `light.<name>_led` (one per gang) becomes `light.<name>_off_led` on that gang. Gangs that share one colour feature keep a single Off LED. An MK4 dimmer uses `light.<name>_on_led_indicator` and `light.<name>_off_led_indicator` on each gang.
+  - **Status LEDs**: `light.<name>_led` (one per gang) becomes one shared `light.<primary_gang>_off_led` per device, or `light.<name>_on_led_indicator` and `light.<name>_off_led_indicator` per gang on MK4 dimmers. A gang whose buttons are de-mapped from its output also gets a `light.<name>_led_indicator`. The device holds that colour in memory only, so Home Assistant writes it again when the device reconnects.
   - **Binary sensors**: `binary_sensor.<name>` now includes the sensor type (`binary_sensor.<name>_socket_in_use`, `_window_position`, `_movement`, `_digitalinput`).
   - **Hub sensors**: the hub name now includes the Lightwave structure name (for example `Link Plus Home`), so hub `Dawn Time`, `Dusk Time`, and `Last Event Received` entity IDs include it too.
 - **Device automations and customisations**:

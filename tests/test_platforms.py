@@ -11,12 +11,10 @@ from homeassistant.helpers import entity_registry as er
 from custom_components.lightwave_smart.climate import CURRENT_HVAC_OFF
 from custom_components.lightwave_smart.const import CONF_HOMEKIT, CONF_LW_AUTH_METHOD, DOMAIN
 from custom_components.lightwave_smart.light import (
-    _adopt_shared_off_led,
     _off_led_name,
     _remove_light_entity,
     _remove_stale_led_entities,
 )
-from tests.helpers.link import add_device, add_featureset
 from custom_components.lightwave_smart.select import (
     _COLOUR_SETUPS,
     _DEFAULT_OUTPUT_MAP,
@@ -25,7 +23,9 @@ from custom_components.lightwave_smart.select import (
 )
 from custom_components.lightwave_smart.sensor import LWRF2Sensor
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from homeassistant.core import State
+from pytest_homeassistant_custom_component.common import MockConfigEntry, mock_restore_cache
+from tests.helpers.link import add_device, add_featureset
 
 
 def _eid(hass, domain, unique_id):
@@ -72,9 +72,6 @@ async def test_platforms_create_entities_and_actions(hass, mock_link):
     def before(hass, entry):
         registry = er.async_get(hass)
         registry.async_get_or_create(
-            "light", DOMAIN, "s1-dimmer_offLed", config_entry=entry, suggested_object_id="shared_off_led"
-        )
-        registry.async_get_or_create(
             "light", DOMAIN, "s1-dimmer-b_offLed", config_entry=entry, suggested_object_id="old_off_led"
         )
         registry.async_get_or_create(
@@ -103,24 +100,11 @@ async def test_platforms_create_entities_and_actions(hass, mock_link):
     link = _link(hass, entry)
     entities = _entities(hass, entry)
 
-    assert _eid(hass, "light", "s1-dimmer-a_offLed") == "light.shared_off_led"
-    assert _eid(hass, "light", "s1-dimmer_offLed") is None
-    assert _eid(hass, "light", "s1-dimmer-b_offLed") == "light.old_off_led"
-    off_leds = [
-        entity for entity in entities
-        if getattr(entity, "feature_type", None) == "rgbColor"
-        and entity._device.device_id == "s1-dimmer"
-    ]
-    assert {entity.unique_id for entity in off_leds} == {"s1-dimmer-a_offLed", "s1-dimmer-b_offLed"}
-    primary = next(entity for entity in off_leds if entity.unique_id == "s1-dimmer-a_offLed")
-    secondary = next(entity for entity in off_leds if entity.unique_id == "s1-dimmer-b_offLed")
-    assert primary.has_entity_name is True
-    assert primary.name == "Off LED"
-    assert primary._featureset_id == "s1-dimmer-a"
-    assert (DOMAIN, "s1-dimmer-a") in primary.device_info["identifiers"]
-    assert secondary._featureset_id == "s1-dimmer-b"
-    assert (DOMAIN, "s1-dimmer-b") in secondary.device_info["identifiers"]
-    assert primary.rgb_color != secondary.rgb_color
+    assert _eid(hass, "light", "s1-dimmer_offLed") == "light.old_off_led"
+    off_led = next(entity for entity in entities if entity.unique_id == "s1-dimmer_offLed")
+    assert off_led.has_entity_name is True
+    assert off_led.name == "Off LED"
+    assert (DOMAIN, "s1-dimmer-a") in off_led.device_info["identifiers"]
     assert registry.async_get_entity_id("light", DOMAIN, "s1-dimmer-a_ledIndicator") is None
     assert registry.async_get_entity_id("light", DOMAIN, "s1-mk4_offLed") is None
     assert _eid(hass, "light", "s1-mk4-fs_uiLEDOnColour") is not None
@@ -409,101 +393,113 @@ async def test_platforms_create_entities_and_actions(hass, mock_link):
     assert _off_led_name([type("F", (), {"name": "  "})(), type("F", (), {"name": "Gang (primary)"})()]) == "Gang (primary) Off LED"
     _remove_light_entity(registry, "does-not-exist")
     _remove_stale_led_entities(registry, [type("F", (), {"featureset_id": "none"})()], "none_offLed")
-    registry.async_get_or_create(
-        "light", DOMAIN, "dev-1_offLed", config_entry=entry, suggested_object_id="device_led"
-    )
-    registry.async_get_or_create(
-        "light", DOMAIN, "gang-1_offLed", config_entry=entry, suggested_object_id="gang_led"
-    )
-    occupied = type("F", (), {
-        "featureset_id": "gang-1",
-        "device": type("D", (), {"device_id": "dev-1"})(),
-    })()
-    _adopt_shared_off_led(registry, occupied)
-    assert _eid(hass, "light", "gang-1_offLed") == "light.gang_led"
-    assert _eid(hass, "light", "dev-1_offLed") is None
-    absent = type("F", (), {
-        "featureset_id": "gang-missing",
-        "device": type("D", (), {"device_id": "dev-missing"})(),
-    })()
-    _adopt_shared_off_led(registry, absent)
 
     # Exercise a sensor constructed with a missing feature key.
     orphan = LWRF2Sensor("Orphan", "s1-dimmer-a", link, by_key["power"].entity_description, hass)
     assert orphan._feature_state("not-a-feature") is None
 
 
-async def test_shared_rgb_feature_is_one_off_led(hass, mock_link, link_script):
-    """Outlets that list one rgbColor feature id keep a single Off LED."""
+async def test_demapped_gang_has_led_indicator(hass, mock_link, link_script, caplog):
+    """A de-mapped gang gets an LED Indicator beside the shared Off LED."""
 
-    def share(link):
-        device = add_device(link, "s1-twin", "L42", room="Kitchen")
-        first = add_featureset(
+    def demap(link):
+        device = add_device(link, "s1-demap", "L22", room="Hall")
+        free = add_featureset(
             link,
             device,
-            "s1-twin-a",
-            "Left (primary)",
-            {"switch": 1, "socketSetup": 1, "rgbColor": 0x010203},
+            "s1-demap-a",
+            "Hall free",
+            {"switch": 1, "dimLevel": 100, "rgbColor": 0x0000FF, "uiIndicator": 0x00FF00, "uiIOMap": 1},
         )
-        second = add_featureset(
+        free.features["uiIOMap"].channel_input_mapped = False
+        add_featureset(
             link,
             device,
-            "s1-twin-b",
-            "Right",
-            {"switch": 0, "socketSetup": 1},
+            "s1-demap-b",
+            "Hall mapped",
+            {"switch": 0, "dimLevel": 0, "rgbColor": 0x0000FF, "uiIndicator": 0, "uiIOMap": 1},
         )
-        feature = first.features["rgbColor"]
-        feature.add_feature_set(second)
-        second.features["rgbColor"] = feature
-
-        kept = add_device(link, "s1-kept", "L42")
-        kept_a = add_featureset(
+        restored = add_featureset(
             link,
-            kept,
-            "s1-kept-a",
-            "Kept A",
-            {"switch": 1, "socketSetup": 1, "rgbColor": 0x040506},
+            device,
+            "s1-demap-c",
+            "Hall restored",
+            {"switch": 1, "dimLevel": 100, "rgbColor": 0x0000FF, "uiIndicator": None, "uiIOMap": 1},
         )
-        kept_b = add_featureset(
-            link,
-            kept,
-            "s1-kept-b",
-            "Kept B",
-            {"switch": 0, "socketSetup": 1},
-        )
-        kept_feature = kept_a.features["rgbColor"]
-        kept_feature.add_feature_set(kept_b)
-        kept_b.features["rgbColor"] = kept_feature
+        restored.features["uiIOMap"].channel_input_mapped = False
 
-    link_script.after_prepare = share
+    link_script.after_prepare = demap
 
     def before(hass, entry):
         registry = er.async_get(hass)
         registry.async_get_or_create(
-            "light", DOMAIN, "s1-twin-b_offLed", config_entry=entry, suggested_object_id="twin_gang"
+            "light", DOMAIN, "s1-demap-a_ledIndicator", config_entry=entry, suggested_object_id="free_indicator"
         )
         registry.async_get_or_create(
-            "light", DOMAIN, "s1-twin-a_ledIndicator", config_entry=entry, suggested_object_id="twin_indicator"
+            "light", DOMAIN, "s1-demap-b_ledIndicator", config_entry=entry, suggested_object_id="mapped_indicator"
         )
         registry.async_get_or_create(
-            "light", DOMAIN, "s1-kept_offLed", config_entry=entry, suggested_object_id="kept_led"
+            "light", DOMAIN, "s1-demap-c_ledIndicator", config_entry=entry, suggested_object_id="restored_indicator"
         )
-        registry.async_get_or_create(
-            "light", DOMAIN, "s1-kept-a_offLed", config_entry=entry, suggested_object_id="kept_gang"
+        mock_restore_cache(
+            hass,
+            [State("light.restored_indicator", "on", {"rgb_color": [255, 0, 0], "brightness": 128})],
         )
 
     entry = await _setup(hass, before=before)
+    link = _link(hass, entry)
     entities = _entities(hass, entry)
+    sent = link._ws.sent
 
-    assert _eid(hass, "light", "s1-twin_offLed") == "light.twin_gang"
-    assert _eid(hass, "light", "s1-twin-a_offLed") is None
-    assert _eid(hass, "light", "s1-twin-b_offLed") is None
-    assert _eid(hass, "light", "s1-twin-a_ledIndicator") is None
-    led = next(entity for entity in entities if entity.unique_id == "s1-twin_offLed")
-    assert [featureset.featureset_id for featureset in led._featuresets] == ["s1-twin-a", "s1-twin-b"]
-    assert (DOMAIN, "s1-twin-a") in led.device_info["identifiers"]
-    assert _eid(hass, "light", "s1-kept_offLed") == "light.kept_led"
-    assert _eid(hass, "light", "s1-kept-a_offLed") is None
+    assert _eid(hass, "light", "s1-demap-a_ledIndicator") == "light.free_indicator"
+    assert _eid(hass, "light", "s1-demap-b_ledIndicator") is None
+    assert _eid(hass, "light", "s1-demap_offLed") is not None
+    free = next(entity for entity in entities if entity.unique_id == "s1-demap-a_ledIndicator")
+    restored = next(entity for entity in entities if entity.unique_id == "s1-demap-c_ledIndicator")
+    assert free.name == "LED Indicator"
+    assert free.assumed_state is True
+    assert free.is_on is True
+    assert free.rgb_color == (0, 255, 0)
+    assert restored.is_on is True
+    assert restored.rgb_color == (255, 0, 0)
+    assert restored.brightness == 128
+
+    restored.async_update_callback(feature="switch")
+    await hass.async_block_till_done()
+    assert restored.is_on is True
+
+    await hass.services.async_call(
+        "light", "turn_on", {"entity_id": "light.free_indicator", "rgb_color": [255, 0, 0]}, blocking=True
+    )
+    item = sent[-1].get_items()[0]["payload"]
+    assert item["featureId"] == "s1-demap-a-uiIndicator"
+    assert item["value"] == 0xFF0000
+
+    device = link.devices["s1-demap"]
+    count = len(sent)
+    device.set_connection_status("disconnected")
+    device.set_connection_status("connected")
+    await hass.async_block_till_done()
+    written = {message.get_items()[0]["payload"]["featureId"] for message in sent[count:]}
+    assert written == {"s1-demap-a-uiIndicator", "s1-demap-c-uiIndicator"}
+
+    await hass.services.async_call("light", "turn_off", {"entity_id": "light.free_indicator"}, blocking=True)
+    count = len(sent)
+    device.set_connection_status("disconnected")
+    device.set_connection_status("connected")
+    await hass.async_block_till_done()
+    written = {message.get_items()[0]["payload"]["featureId"] for message in sent[count:]}
+    assert written == {"s1-demap-c-uiIndicator"}
+
+    async def fail(*args, **kwargs):
+        raise RuntimeError("offline")
+
+    link.async_set_led_rgb_by_featureset_id = fail
+    device.set_connection_status("disconnected")
+    device.set_connection_status("connected")
+    await hass.async_block_till_done()
+    assert "Could not restore the LED Indicator on s1-demap-c" in caplog.text
+    assert restored.is_on is True
 
 
 def test_colour_output_map_rules():
@@ -560,8 +556,6 @@ async def test_homekit_hides_cloud_features(hass, mock_link):
     assert hidden("binary_sensor", "s1-window-fs_uiDigitalInput") is None
     assert hidden("update", "s1-dimmer_firmware") is None
     assert hidden("light", "s1-mk4-fs_uiLEDOnColour") is None
-    assert hidden("light", "s1-dimmer-a_offLed") is None
-    assert hidden("light", "s1-dimmer-b_offLed") is None
     assert hidden("switch", "s1-gen1-fs_smartSwitch") is None
     assert hidden("binary_sensor", "s1-hub_cloudLink") is None
     assert hidden("binary_sensor", "s1-dimmer_connectivity") is None

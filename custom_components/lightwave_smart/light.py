@@ -9,6 +9,7 @@ from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity import EntityCategory
+from homeassistant.helpers.restore_state import RestoreEntity
 from .entity import LightwaveEntity, async_lightwave_command
 from .utils import (
     make_entity_device_info,
@@ -64,6 +65,39 @@ OFF_UI_LED = LightEntityDescription(
     entity_category=EntityCategory.CONFIG
 )
 
+UI_INDICATOR = "uiIndicator"
+
+LED_INDICATOR = LightEntityDescription(
+    key="ledIndicator",
+    name="LED Indicator",
+    icon="mdi:led-on",
+    has_entity_name=True,
+)
+
+def _indicator_featuresets(link):
+    """Gangs whose buttons and LED are de-mapped from the output.
+
+    The dimmer no longer drives that LED from the relay, so uiIndicator
+    sets it directly. That is what the Link2 app's multi-way automations
+    write on each slave gang.
+    """
+    found = []
+    seen = set()
+    for device in link.devices.values():
+        for featureset in device.featuresets:
+            if featureset.featureset_id in seen:
+                continue
+            seen.add(featureset.featureset_id)
+            io_map = featureset.features.get("uiIOMap")
+            if (
+                featureset.has_feature(UI_INDICATOR)
+                and io_map is not None
+                and getattr(io_map, "channel_input_mapped", True) is False
+                and not featureset.virtual_product_code
+            ):
+                found.append(featureset)
+    return found
+
 def _ui_led_featuresets(link):
     """Gang featuresets that use uiLEDOnColour and uiLEDOffColour."""
     found = []
@@ -87,29 +121,27 @@ def _remove_light_entity(entity_registry, unique_id):
     if entity_id is not None:
         entity_registry.async_remove(entity_id)
 
-def _led_groups_by_device(link):
-    """rgbColor featuresets on each device, grouped by feature id.
+def _led_featuresets_by_device(link):
+    """Featuresets that expose rgbColor, grouped by physical device.
 
-    Each feature id gets one Off LED. Featuresets that list the same feature
-    id share that light, because a write to any of them is the same write.
+    A multi-gang device has one status LED. Each gang featureset still
+    carries rgbColor, so callers must create a single entity per device.
     """
-    by_device = {}
+    groups = []
     for device in link.devices.values():
-        groups = {}
+        featuresets = []
         seen = set()
         for featureset in device.featuresets:
-            if featureset.featureset_id in seen or not featureset.has_led():
+            if not featureset.has_led() or featureset.featureset_id in seen:
                 continue
             seen.add(featureset.featureset_id)
-            feature = featureset.features.get("rgbColor")
-            feature_id = getattr(feature, "id", None) if feature is not None else None
-            groups.setdefault(feature_id or featureset.featureset_id, []).append(featureset)
-        if groups:
-            by_device[device.device_id] = list(groups.values())
-    return by_device
+            featuresets.append(featureset)
+        if featuresets:
+            groups.append(featuresets)
+    return groups
 
 def _primary_featureset(featuresets):
-    """Gang the shared Off LED was shown on."""
+    """Gang whose name should label the shared Off LED."""
     anchor = featuresets[0]
     for featureset in featuresets:
         if "(primary)" in (featureset.name or "").lower():
@@ -130,7 +162,7 @@ def _off_led_name(featuresets):
     return "Off LED"
 
 def _migrate_off_led_unique_id(entity_registry, featuresets, new_unique_id):
-    """Keep one existing Off LED entity when several gangs share a feature id.
+    """Keep one existing Off LED entity when its unique id changes.
 
     Renames, entity ids, and disabled flags stay on that entity. Other
     gangs are removed by the caller.
@@ -147,33 +179,13 @@ def _migrate_off_led_unique_id(entity_registry, featuresets, new_unique_id):
         entity_registry.async_update_entity(entity_id, new_unique_id=new_unique_id)
         return
 
-def _adopt_shared_off_led(entity_registry, featureset):
-    """Move a device-level Off LED back onto this gang.
-
-    Releases that used one Off LED for a plate stored it as
-    {device_id}_offLed and showed it on the primary gang. The entity id,
-    name, and disabled flag stay on that entity. When this gang already
-    has an Off LED, the device-level entity is removed.
-    """
-    gang_unique_id = f"{featureset.featureset_id}_{OFF_LED.key}"
-    device_unique_id = f"{featureset.device.device_id}_{OFF_LED.key}"
-    device_entity_id = entity_registry.async_get_entity_id("light", DOMAIN, device_unique_id)
-    if device_entity_id is None:
-        return
-    gang_entity_id = entity_registry.async_get_entity_id("light", DOMAIN, gang_unique_id)
-    if gang_entity_id is None:
-        entity_registry.async_update_entity(device_entity_id, new_unique_id=gang_unique_id)
-        return
-    entity_registry.async_remove(device_entity_id)
-
 def _remove_stale_led_entities(entity_registry, featuresets, keep_unique_id):
-    """Drop Off LED entities for a shared rgbColor feature, and old ledIndicator entities."""
+    """Drop per-gang Off LED entities."""
     for featureset in featuresets:
-        for suffix in (OFF_LED.key, "ledIndicator"):
-            unique_id = f"{featureset.featureset_id}_{suffix}"
-            if unique_id == keep_unique_id:
-                continue
-            _remove_light_entity(entity_registry, unique_id)
+        unique_id = f"{featureset.featureset_id}_{OFF_LED.key}"
+        if unique_id == keep_unique_id:
+            continue
+        _remove_light_entity(entity_registry, unique_id)
 
 async def async_setup_entry(hass, config_entry, async_add_entities):
     """Find and return Lightwave lights."""
@@ -199,26 +211,17 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
     ui_led_featuresets = _ui_led_featuresets(link)
     ui_led_device_ids = {featureset.device.device_id for featureset in ui_led_featuresets}
 
-    for device_id, device_groups in _led_groups_by_device(link).items():
-        featuresets = [featureset for group in device_groups for featureset in group]
+    for featuresets in _led_featuresets_by_device(link):
+        device_id = featuresets[0].device.device_id
         try:
             if device_id in ui_led_device_ids:
                 _remove_stale_led_entities(entity_registry, featuresets, None)
                 _remove_light_entity(entity_registry, f"{device_id}_{OFF_LED.key}")
                 continue
-            if all(len(group) == 1 for group in device_groups):
-                _adopt_shared_off_led(entity_registry, _primary_featureset(featuresets))
-            for group in device_groups:
-                if len(group) == 1:
-                    led = LWRF2LED(group, link, OFF_LED, per_gang=True)
-                    _remove_light_entity(
-                        entity_registry, f"{group[0].featureset_id}_ledIndicator"
-                    )
-                else:
-                    led = LWRF2LED(group, link, OFF_LED)
-                    _migrate_off_led_unique_id(entity_registry, group, led.unique_id)
-                    _remove_stale_led_entities(entity_registry, group, led.unique_id)
-                lights.append(led)
+            led = LWRF2LED(featuresets, link, OFF_LED)
+            _migrate_off_led_unique_id(entity_registry, featuresets, led.unique_id)
+            _remove_stale_led_entities(entity_registry, featuresets, led.unique_id)
+            lights.append(led)
         except Exception:
             _LOGGER.exception(
                 "Could not add LWRF2LED for device %s",
@@ -234,7 +237,21 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
                 "Could not add MK4 LED indicators for featureset %s",
                 featureset.featureset_id,
             )
-            
+
+    indicator_ids = set()
+    for featureset in _indicator_featuresets(link):
+        try:
+            lights.append(LWRF2Indicator(featureset, link))
+            indicator_ids.add(featureset.featureset_id)
+        except Exception:
+            _LOGGER.exception(
+                "Could not add LED Indicator for featureset %s",
+                featureset.featureset_id,
+            )
+
+    for featureset_id in link.featuresets:
+        if featureset_id not in indicator_ids:
+            _remove_light_entity(entity_registry, f"{featureset_id}_{LED_INDICATOR.key}")
 
     config_entry.runtime_data.entities.extend(lights)
     async_add_entities(lights)
@@ -627,13 +644,14 @@ class LWRF2Light(LightwaveEntity, LightEntity):
 
 
 class LWRF2LED(LightwaveEntity, LightEntity):
-    """Locator LED colour for a Lightwave gang.
+    """Locator LED colour for a Lightwave device.
 
-    Each gang stores its own rgbColor feature, and that gang gets an Off LED
-    which reads and writes that feature. Featuresets that list the same
-    rgbColor feature id share one Off LED: it writes the first featureset
-    and follows updates reported on the others. That shared light stays on
-    the primary gang.
+    rgbColor is one setting for the whole device. Multi-gang dimmers and
+    sockets repeat it on every gang, so that entity reads and writes the
+    first featureset and still follows updates reported on the others.
+
+    The shared Off LED is named from the primary gang, because the parent
+    device name joins every gang together.
 
     MK4 gangs use uiLEDOnColour and uiLEDOffColour. Those stay on the gang,
     because each gang can have its own on and off colour.
@@ -823,3 +841,60 @@ class LWRF2LED(LightwaveEntity, LightEntity):
     def extra_state_attributes(self):
         """Return the optional state attributes."""
         return get_extra_state_attributes(self)
+
+
+class LWRF2Indicator(LWRF2LED, RestoreEntity):
+    """LED colour for a gang whose buttons are de-mapped from the output.
+
+    uiIndicator is held in volatile memory. A power cut clears it, and a
+    button press briefly shows green, red, or blue over it. The last colour
+    is restored after a restart and written again when the device reconnects.
+    """
+
+    def __init__(self, featureset, link):
+        super().__init__([featureset], link, LED_INDICATOR, UI_INDICATOR, per_gang=True)
+        self._attr_assumed_state = True
+        self._device_connected = self._device.connection_status == "connected"
+
+    async def async_added_to_hass(self):
+        await super().async_added_to_hass()
+        if self._featureset.features[self.feature_type].state is None:
+            last_state = await self.async_get_last_state()
+            if last_state is not None and last_state.state == "on":
+                rgb = last_state.attributes.get("rgb_color")
+                if rgb:
+                    self._r, self._g, self._b = (int(value) for value in rgb)
+                brightness = last_state.attributes.get("brightness")
+                if brightness:
+                    self._brightness = int(brightness)
+                self._state = True
+        device_id = self._device.device_id
+        await self._lwlink.async_register_connection_status_callback(
+            device_id, self._async_connection_changed
+        )
+        self.async_on_remove(
+            lambda: self._lwlink.unregister_connection_status_callback(
+                device_id, self._async_connection_changed
+            )
+        )
+
+    async def async_update(self):
+        """Keep the last colour while the hub has no uiIndicator value."""
+        if self._color_featureset.features[self.feature_type].state is not None:
+            await super().async_update()
+
+    @callback
+    def _async_connection_changed(self, **kwargs):
+        connected = self._device.connection_status == "connected"
+        reconnected = connected and not self._device_connected
+        self._device_connected = connected
+        if reconnected and self._state:
+            self.hass.async_create_task(self._async_reapply())
+
+    async def _async_reapply(self):
+        try:
+            await self.async_turn_on()
+        except HomeAssistantError:
+            _LOGGER.warning(
+                "Could not restore the LED Indicator on %s", self._featureset_id
+            )

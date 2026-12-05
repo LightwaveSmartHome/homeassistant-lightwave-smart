@@ -108,7 +108,14 @@ Smart LED strip drivers (L84V24) are added as lights. The controls follow the fu
 
 If you add a new device you can reload the integration (Settings > Devices & services > Lightwave Smart > three-dot menu > Reload) or restart Home Assistant to see the new devices, alternatively remove and re-add the integration.
 
-Sensors, including power consumption, are added with the device. Power and energy are shown with the other controls, including on sockets and dimmers. A thermostat or TRV also has a temperature sensor. Humidity, valve level, and call for heat are added when the device reports those features. The button lock is a Lock entity on the device. Each gang with its own standby colour has an Off LED. Gangs that share one colour feature share that Off LED. An MK4 dimmer has an On LED Indicator and an Off LED Indicator on each gang.
+Sensors, including power consumption, are added with the device. Power and energy are shown with the other controls, including on sockets and dimmers. A thermostat or TRV also has a temperature sensor. Humidity, valve level, and call for heat are added when the device reports those features. The button lock is a Lock entity on the device. Status LEDs are lights on the device: one Off LED, shared across the gangs of a multi-gang device, or an On LED Indicator and an Off LED Indicator on each gang of an MK4 dimmer. On MK1 to MK3 devices the Off LED colour applies to the whole plate. For a separate colour per gang, use an MK4 dimmer.
+
+A gang whose buttons are de-mapped from its output (for example, set to control smart bulbs in the Lightwave app) also gets an LED Indicator light. Use it to show the state of whatever that gang controls. Conditions:
+
+- It is added only for gangs that are de-mapped when the integration loads. Reload the integration after you change the mapping.
+- The device keeps this colour in memory only. A power cut clears it. Home Assistant writes the last colour again when the device reconnects and after a restart, but it cannot confirm the colour shown, so the entity has an assumed state.
+- A button press briefly shows the press colour (green, red, or blue) over it.
+- If Auto LED Off is on for the device, the LED may be switched off.
 
 Every feature reported by a Lightwave device is also exposed as a read-only attribute named `lwrf_*`, including features that already have their own entity.
 
