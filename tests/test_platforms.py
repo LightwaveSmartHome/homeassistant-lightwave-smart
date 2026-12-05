@@ -1,6 +1,8 @@
 """Platform setup, actions, callbacks, and the HomeKit hide option."""
 
+import asyncio
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 from homeassistant.components.light import ATTR_BRIGHTNESS, ATTR_COLOR_TEMP_KELVIN, ATTR_HS_COLOR
@@ -10,7 +12,9 @@ from homeassistant.helpers import entity_registry as er
 
 from custom_components.lightwave_smart.climate import CURRENT_HVAC_OFF
 from custom_components.lightwave_smart.const import CONF_HOMEKIT, CONF_LW_AUTH_METHOD, DOMAIN
+from custom_components.lightwave_smart import light as light_module
 from custom_components.lightwave_smart.light import (
+    _async_read_unknown_mappings,
     _off_led_name,
     _remove_light_entity,
     _remove_stale_led_entities,
@@ -507,18 +511,35 @@ async def test_gang_mapping_change_reloads(hass, mock_link, link_script, monkeyp
 
     def gangs(link):
         device = add_device(link, "s1-map", "L22", room="Hall")
-        for featureset_id, name in (("s1-map-a", "Hall free"), ("s1-map-b", "Hall mapped")):
+        for featureset_id, name, io_map in (
+            ("s1-map-a", "Hall free", 1),
+            ("s1-map-b", "Hall mapped", 1),
+            ("s1-map-c", "Hall unread", None),
+            ("s1-map-d", "Hall unknown", None),
+        ):
             add_featureset(
                 link,
                 device,
                 featureset_id,
                 name,
-                {"switch": 1, "dimLevel": 100, "rgbColor": 0x0000FF, "uiIndicator": 0, "uiIOMap": 1},
+                {"switch": 1, "dimLevel": 100, "rgbColor": 0x0000FF, "uiIndicator": 0, "uiIOMap": io_map},
             )
-        link.featuresets["s1-map-a"].features["uiIOMap"].channel_input_mapped = False
+        for featureset_id in ("s1-map-a", "s1-map-c", "s1-map-d"):
+            link.featuresets[featureset_id].features["uiIOMap"].channel_input_mapped = False
+
+        async def no_answer():
+            return None
+
+        link.featuresets["s1-map-d"].features["uiIOMap"].async_read_feature_state = no_answer
 
     link_script.after_prepare = gangs
-    entry = await _setup(hass)
+
+    def before(hass, entry):
+        er.async_get(hass).async_get_or_create(
+            "light", DOMAIN, "s1-map-d_ledIndicator", config_entry=entry, suggested_object_id="unknown_indicator"
+        )
+
+    entry = await _setup(hass, before=before)
     link = _link(hass, entry)
     reloads = []
     monkeypatch.setattr(hass.config_entries, "async_schedule_reload", reloads.append)
@@ -526,12 +547,19 @@ async def test_gang_mapping_change_reloads(hass, mock_link, link_script, monkeyp
     mapped = link.featuresets["s1-map-b"]
     assert _eid(hass, "light", "s1-map-a_ledIndicator") is not None
     assert _eid(hass, "light", "s1-map-b_ledIndicator") is None
+    assert link.featuresets["s1-map-c"].features["uiIOMap"].state == 1
+    assert _eid(hass, "light", "s1-map-c_ledIndicator") is not None
+    assert _eid(hass, "light", "s1-map-d_ledIndicator") == "light.unknown_indicator"
+    assert not any(entity.unique_id == "s1-map-d_ledIndicator" for entity in _entities(hass, entry))
 
     mapped.call_event_callbacks(mapped.features["switch"], 1, 0)
     free.call_event_callbacks(free.features["uiIOMap"], 1, 1)
+    free.call_event_callbacks(free.features["uiIOMap"], 1, 3)
     assert reloads == []
 
     mapped.features["uiIOMap"].channel_input_mapped = False
+    mapped.call_event_callbacks(mapped.features["uiIOMap"], None, 0)
+    assert reloads == []
     mapped.call_event_callbacks(mapped.features["uiIOMap"], 1, 0)
     mapped.call_event_callbacks(mapped.features["uiIOMap"], 0, 0)
     await hass.async_block_till_done()
@@ -540,6 +568,20 @@ async def test_gang_mapping_change_reloads(hass, mock_link, link_script, monkeyp
     assert await hass.config_entries.async_unload(entry.entry_id)
     assert mapped._event_callbacks == []
     assert free._event_callbacks == []
+
+
+async def test_mapping_read_timeout(monkeypatch, caplog):
+    """A slow mapping read leaves the gang unknown instead of blocking setup."""
+
+    class SlowMapping:
+        state = None
+
+        async def async_read_feature_state(self):
+            await asyncio.sleep(1)
+
+    monkeypatch.setattr(light_module, "MAPPING_READ_TIMEOUT", 0.01)
+    await _async_read_unknown_mappings([SimpleNamespace(features={"uiIOMap": SlowMapping()})])
+    assert "Timed out reading gang button mappings" in caplog.text
 
 
 def test_colour_output_map_rules():

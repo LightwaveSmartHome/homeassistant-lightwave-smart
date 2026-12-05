@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from .const import CONF_HOMEKIT, DOMAIN
 from homeassistant.components.light import (
@@ -66,6 +67,7 @@ OFF_UI_LED = LightEntityDescription(
 )
 
 UI_INDICATOR = "uiIndicator"
+MAPPING_READ_TIMEOUT = 15
 
 LED_INDICATOR = LightEntityDescription(
     key="ledIndicator",
@@ -103,26 +105,53 @@ def _is_demapped(featureset):
     return getattr(io_map, "channel_input_mapped", True) is False
 
 
-async def _async_watch_gang_mapping(hass, config_entry, link, featuresets, indicator_ids):
-    """Reload when a gang is mapped or de-mapped, so its LED Indicator follows."""
-    reload_scheduled = False
+async def _async_read_unknown_mappings(featuresets):
+    """Read button mappings the link has not loaded yet.
 
-    @callback
-    def mapping_changed(**kwargs):
-        nonlocal reload_scheduled
-        if kwargs.get("feature") != "uiIOMap" or reload_scheduled:
-            return
-        demapped = {fs.featureset_id for fs in featuresets if _is_demapped(fs)}
-        if demapped != indicator_ids:
-            reload_scheduled = True
-            _LOGGER.info("Gang button mapping changed, reloading to update LED Indicators")
-            hass.config_entries.async_schedule_reload(config_entry.entry_id)
+    The link reads feature states in the background after setup starts, so
+    a mapping can still be unknown here. Gangs left unknown get no LED
+    Indicator change until the next load.
+    """
+    unread = [fs.features["uiIOMap"] for fs in featuresets if fs.features["uiIOMap"].state is None]
+    if not unread:
+        return
+    try:
+        async with asyncio.timeout(MAPPING_READ_TIMEOUT):
+            await asyncio.gather(
+                *(feature.async_read_feature_state() for feature in unread),
+                return_exceptions=True,
+            )
+    except TimeoutError:
+        _LOGGER.warning("Timed out reading gang button mappings")
+
+
+async def _async_watch_gang_mapping(hass, config_entry, link, featuresets, indicator_ids):
+    """Reload when a gang is mapped or de-mapped, so its LED Indicator follows.
+
+    Only a change to a known mapping counts. The first read of a mapping
+    must not reload, or each new link would reload again.
+    """
+    reload_scheduled = False
 
     for featureset in featuresets:
         featureset_id = featureset.featureset_id
+
+        @callback
+        def mapping_changed(featureset=featureset, **kwargs):
+            nonlocal reload_scheduled
+            if kwargs.get("feature") != "uiIOMap" or reload_scheduled:
+                return
+            prev_value = kwargs.get("prev_value")
+            if prev_value is None or prev_value == kwargs.get("new_value"):
+                return
+            if _is_demapped(featureset) != (featureset.featureset_id in indicator_ids):
+                reload_scheduled = True
+                _LOGGER.info("Gang button mapping changed, reloading to update LED Indicators")
+                hass.config_entries.async_schedule_reload(config_entry.entry_id)
+
         await link.async_register_feature_callback(featureset_id, mapping_changed)
         config_entry.async_on_unload(
-            lambda fid=featureset_id: drop_feature_callback(link, fid, mapping_changed)
+            lambda fid=featureset_id, cb=mapping_changed: drop_feature_callback(link, fid, cb)
         )
 
 def _ui_led_featuresets(link):
@@ -266,9 +295,13 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
             )
 
     candidates = _indicator_candidates(link)
+    await _async_read_unknown_mappings(candidates)
+    unknown_ids = {
+        fs.featureset_id for fs in candidates if fs.features["uiIOMap"].state is None
+    }
     indicator_ids = set()
     for featureset in candidates:
-        if not _is_demapped(featureset):
+        if featureset.featureset_id in unknown_ids or not _is_demapped(featureset):
             continue
         try:
             lights.append(LWRF2Indicator(featureset, link))
@@ -280,7 +313,7 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
             )
 
     for featureset_id in link.featuresets:
-        if featureset_id not in indicator_ids:
+        if featureset_id not in indicator_ids and featureset_id not in unknown_ids:
             _remove_light_entity(entity_registry, f"{featureset_id}_{LED_INDICATOR.key}")
 
     await _async_watch_gang_mapping(hass, config_entry, link, candidates, indicator_ids)
