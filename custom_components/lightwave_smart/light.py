@@ -87,27 +87,29 @@ def _remove_light_entity(entity_registry, unique_id):
     if entity_id is not None:
         entity_registry.async_remove(entity_id)
 
-def _led_featuresets_by_device(link):
-    """Featuresets that expose rgbColor, grouped by physical device.
+def _led_groups_by_device(link):
+    """rgbColor featuresets on each device, grouped by feature id.
 
-    A multi-gang device has one status LED. Each gang featureset still
-    carries rgbColor, so callers must create a single entity per device.
+    Each feature id gets one Off LED. Featuresets that list the same feature
+    id share that light, because a write to any of them is the same write.
     """
-    groups = []
+    by_device = {}
     for device in link.devices.values():
-        featuresets = []
+        groups = {}
         seen = set()
         for featureset in device.featuresets:
-            if not featureset.has_led() or featureset.featureset_id in seen:
+            if featureset.featureset_id in seen or not featureset.has_led():
                 continue
             seen.add(featureset.featureset_id)
-            featuresets.append(featureset)
-        if featuresets:
-            groups.append(featuresets)
-    return groups
+            feature = featureset.features.get("rgbColor")
+            feature_id = getattr(feature, "id", None) if feature is not None else None
+            groups.setdefault(feature_id or featureset.featureset_id, []).append(featureset)
+        if groups:
+            by_device[device.device_id] = list(groups.values())
+    return by_device
 
 def _primary_featureset(featuresets):
-    """Gang whose name should label the shared Off LED."""
+    """Gang the shared Off LED was shown on."""
     anchor = featuresets[0]
     for featureset in featuresets:
         if "(primary)" in (featureset.name or "").lower():
@@ -128,7 +130,7 @@ def _off_led_name(featuresets):
     return "Off LED"
 
 def _migrate_off_led_unique_id(entity_registry, featuresets, new_unique_id):
-    """Keep one existing Off LED entity when its unique id changes.
+    """Keep one existing Off LED entity when several gangs share a feature id.
 
     Renames, entity ids, and disabled flags stay on that entity. Other
     gangs are removed by the caller.
@@ -145,8 +147,27 @@ def _migrate_off_led_unique_id(entity_registry, featuresets, new_unique_id):
         entity_registry.async_update_entity(entity_id, new_unique_id=new_unique_id)
         return
 
+def _adopt_shared_off_led(entity_registry, featureset):
+    """Move a device-level Off LED back onto this gang.
+
+    Releases that used one Off LED for a plate stored it as
+    {device_id}_offLed and showed it on the primary gang. The entity id,
+    name, and disabled flag stay on that entity. When this gang already
+    has an Off LED, the device-level entity is removed.
+    """
+    gang_unique_id = f"{featureset.featureset_id}_{OFF_LED.key}"
+    device_unique_id = f"{featureset.device.device_id}_{OFF_LED.key}"
+    device_entity_id = entity_registry.async_get_entity_id("light", DOMAIN, device_unique_id)
+    if device_entity_id is None:
+        return
+    gang_entity_id = entity_registry.async_get_entity_id("light", DOMAIN, gang_unique_id)
+    if gang_entity_id is None:
+        entity_registry.async_update_entity(device_entity_id, new_unique_id=gang_unique_id)
+        return
+    entity_registry.async_remove(device_entity_id)
+
 def _remove_stale_led_entities(entity_registry, featuresets, keep_unique_id):
-    """Drop per-gang Off LED entities and the old uiIndicator ledIndicator."""
+    """Drop Off LED entities for a shared rgbColor feature, and old ledIndicator entities."""
     for featureset in featuresets:
         for suffix in (OFF_LED.key, "ledIndicator"):
             unique_id = f"{featureset.featureset_id}_{suffix}"
@@ -178,17 +199,26 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
     ui_led_featuresets = _ui_led_featuresets(link)
     ui_led_device_ids = {featureset.device.device_id for featureset in ui_led_featuresets}
 
-    for featuresets in _led_featuresets_by_device(link):
-        device_id = featuresets[0].device.device_id
+    for device_id, device_groups in _led_groups_by_device(link).items():
+        featuresets = [featureset for group in device_groups for featureset in group]
         try:
             if device_id in ui_led_device_ids:
                 _remove_stale_led_entities(entity_registry, featuresets, None)
                 _remove_light_entity(entity_registry, f"{device_id}_{OFF_LED.key}")
                 continue
-            led = LWRF2LED(featuresets, link, OFF_LED)
-            _migrate_off_led_unique_id(entity_registry, featuresets, led.unique_id)
-            _remove_stale_led_entities(entity_registry, featuresets, led.unique_id)
-            lights.append(led)
+            if all(len(group) == 1 for group in device_groups):
+                _adopt_shared_off_led(entity_registry, _primary_featureset(featuresets))
+            for group in device_groups:
+                if len(group) == 1:
+                    led = LWRF2LED(group, link, OFF_LED, per_gang=True)
+                    _remove_light_entity(
+                        entity_registry, f"{group[0].featureset_id}_ledIndicator"
+                    )
+                else:
+                    led = LWRF2LED(group, link, OFF_LED)
+                    _migrate_off_led_unique_id(entity_registry, group, led.unique_id)
+                    _remove_stale_led_entities(entity_registry, group, led.unique_id)
+                lights.append(led)
         except Exception:
             _LOGGER.exception(
                 "Could not add LWRF2LED for device %s",
@@ -597,14 +627,13 @@ class LWRF2Light(LightwaveEntity, LightEntity):
 
 
 class LWRF2LED(LightwaveEntity, LightEntity):
-    """Locator LED colour for a Lightwave device.
+    """Locator LED colour for a Lightwave gang.
 
-    rgbColor is one setting for the whole device. Multi-gang dimmers and
-    sockets repeat it on every gang, so that entity reads and writes the
-    first featureset and still follows updates reported on the others.
-
-    The shared Off LED is named from the primary gang, because the parent
-    device name joins every gang together.
+    Each gang stores its own rgbColor feature, and that gang gets an Off LED
+    which reads and writes that feature. Featuresets that list the same
+    rgbColor feature id share one Off LED: it writes the first featureset
+    and follows updates reported on the others. That shared light stays on
+    the primary gang.
 
     MK4 gangs use uiLEDOnColour and uiLEDOffColour. Those stay on the gang,
     because each gang can have its own on and off colour.
