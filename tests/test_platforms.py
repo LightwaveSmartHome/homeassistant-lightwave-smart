@@ -502,6 +502,46 @@ async def test_demapped_gang_has_led_indicator(hass, mock_link, link_script, cap
     assert restored.is_on is True
 
 
+async def test_gang_mapping_change_reloads(hass, mock_link, link_script, monkeypatch):
+    """Mapping or de-mapping a gang reloads once so its LED Indicator follows."""
+
+    def gangs(link):
+        device = add_device(link, "s1-map", "L22", room="Hall")
+        for featureset_id, name in (("s1-map-a", "Hall free"), ("s1-map-b", "Hall mapped")):
+            add_featureset(
+                link,
+                device,
+                featureset_id,
+                name,
+                {"switch": 1, "dimLevel": 100, "rgbColor": 0x0000FF, "uiIndicator": 0, "uiIOMap": 1},
+            )
+        link.featuresets["s1-map-a"].features["uiIOMap"].channel_input_mapped = False
+
+    link_script.after_prepare = gangs
+    entry = await _setup(hass)
+    link = _link(hass, entry)
+    reloads = []
+    monkeypatch.setattr(hass.config_entries, "async_schedule_reload", reloads.append)
+    free = link.featuresets["s1-map-a"]
+    mapped = link.featuresets["s1-map-b"]
+    assert _eid(hass, "light", "s1-map-a_ledIndicator") is not None
+    assert _eid(hass, "light", "s1-map-b_ledIndicator") is None
+
+    mapped.call_event_callbacks(mapped.features["switch"], 1, 0)
+    free.call_event_callbacks(free.features["uiIOMap"], 1, 1)
+    assert reloads == []
+
+    mapped.features["uiIOMap"].channel_input_mapped = False
+    mapped.call_event_callbacks(mapped.features["uiIOMap"], 1, 0)
+    mapped.call_event_callbacks(mapped.features["uiIOMap"], 0, 0)
+    await hass.async_block_till_done()
+    assert reloads == [entry.entry_id]
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    assert mapped._event_callbacks == []
+    assert free._event_callbacks == []
+
+
 def test_colour_output_map_rules():
     assert _output_roles("nope") is None
     assert _output_roles(None) is None

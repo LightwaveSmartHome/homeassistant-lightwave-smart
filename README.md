@@ -112,7 +112,7 @@ Sensors, including power consumption, are added with the device. Power and energ
 
 A gang whose buttons are de-mapped from its output (for example, set to control smart bulbs in the Lightwave app) also gets an LED Indicator light. Use it to show the state of whatever that gang controls. Conditions:
 
-- It is added only for gangs that are de-mapped when the integration loads. Reload the integration after you change the mapping.
+- When you map or de-map a gang, the integration reloads itself to add or remove the LED Indicator.
 - The device keeps this colour in memory only. A power cut clears it. Home Assistant writes the last colour again when the device reconnects and after a restart, but it cannot confirm the colour shown, so the entity has an assumed state.
 - A button press briefly shows the press colour (green, red, or blue) over it.
 - If Auto LED Off is on for the device, the LED may be switched off.

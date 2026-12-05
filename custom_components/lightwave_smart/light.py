@@ -10,7 +10,7 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.restore_state import RestoreEntity
-from .entity import LightwaveEntity, async_lightwave_command
+from .entity import LightwaveEntity, async_lightwave_command, drop_feature_callback
 from .utils import (
     make_entity_device_info,
     get_extra_state_attributes
@@ -74,13 +74,8 @@ LED_INDICATOR = LightEntityDescription(
     has_entity_name=True,
 )
 
-def _indicator_featuresets(link):
-    """Gangs whose buttons and LED are de-mapped from the output.
-
-    The dimmer no longer drives that LED from the relay, so uiIndicator
-    sets it directly. That is what the Link2 app's multi-way automations
-    write on each slave gang.
-    """
+def _indicator_candidates(link):
+    """Gangs that have a uiIndicator and a button mapping."""
     found = []
     seen = set()
     for device in link.devices.values():
@@ -88,15 +83,47 @@ def _indicator_featuresets(link):
             if featureset.featureset_id in seen:
                 continue
             seen.add(featureset.featureset_id)
-            io_map = featureset.features.get("uiIOMap")
             if (
                 featureset.has_feature(UI_INDICATOR)
-                and io_map is not None
-                and getattr(io_map, "channel_input_mapped", True) is False
+                and featureset.features.get("uiIOMap") is not None
                 and not featureset.virtual_product_code
             ):
                 found.append(featureset)
     return found
+
+
+def _is_demapped(featureset):
+    """True when the gang's buttons and LED are de-mapped from the output.
+
+    The dimmer no longer drives that LED from the relay, so uiIndicator
+    sets it directly. That is what the Link2 app's multi-way automations
+    write on each slave gang.
+    """
+    io_map = featureset.features["uiIOMap"]
+    return getattr(io_map, "channel_input_mapped", True) is False
+
+
+async def _async_watch_gang_mapping(hass, config_entry, link, featuresets, indicator_ids):
+    """Reload when a gang is mapped or de-mapped, so its LED Indicator follows."""
+    reload_scheduled = False
+
+    @callback
+    def mapping_changed(**kwargs):
+        nonlocal reload_scheduled
+        if kwargs.get("feature") != "uiIOMap" or reload_scheduled:
+            return
+        demapped = {fs.featureset_id for fs in featuresets if _is_demapped(fs)}
+        if demapped != indicator_ids:
+            reload_scheduled = True
+            _LOGGER.info("Gang button mapping changed, reloading to update LED Indicators")
+            hass.config_entries.async_schedule_reload(config_entry.entry_id)
+
+    for featureset in featuresets:
+        featureset_id = featureset.featureset_id
+        await link.async_register_feature_callback(featureset_id, mapping_changed)
+        config_entry.async_on_unload(
+            lambda fid=featureset_id: drop_feature_callback(link, fid, mapping_changed)
+        )
 
 def _ui_led_featuresets(link):
     """Gang featuresets that use uiLEDOnColour and uiLEDOffColour."""
@@ -238,8 +265,11 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
                 featureset.featureset_id,
             )
 
+    candidates = _indicator_candidates(link)
     indicator_ids = set()
-    for featureset in _indicator_featuresets(link):
+    for featureset in candidates:
+        if not _is_demapped(featureset):
+            continue
         try:
             lights.append(LWRF2Indicator(featureset, link))
             indicator_ids.add(featureset.featureset_id)
@@ -252,6 +282,8 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
     for featureset_id in link.featuresets:
         if featureset_id not in indicator_ids:
             _remove_light_entity(entity_registry, f"{featureset_id}_{LED_INDICATOR.key}")
+
+    await _async_watch_gang_mapping(hass, config_entry, link, candidates, indicator_ids)
 
     config_entry.runtime_data.entities.extend(lights)
     async_add_entities(lights)
