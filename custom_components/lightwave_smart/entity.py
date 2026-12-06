@@ -32,7 +32,12 @@ class LightwaveEntity(Entity):
             await self.async_subscribe_feature(self._featureset_id)
 
     async def async_subscribe_feature(self, featureset_id: str) -> None:
-        """Register a feature callback and drop it when the entity is removed."""
+        """Register a feature callback and drop it when the entity is removed.
+
+        A feature state can arrive between building the entity and this
+        subscription, for example while the light platform reads gang mappings.
+        Its callback finds no subscriber, so read the cached state once more.
+        """
         await self._lwlink.async_register_feature_callback(
             featureset_id, self.async_update_callback
         )
@@ -41,6 +46,7 @@ class LightwaveEntity(Entity):
                 self._lwlink, fid, self.async_update_callback
             )
         )
+        self.async_schedule_update_ha_state(True)
 
     async def async_subscribe_general(self) -> None:
         """Register a link-wide callback and drop it when the entity is removed."""
